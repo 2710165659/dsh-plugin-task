@@ -1,0 +1,26 @@
+{
+  "name": "@local/dsh-plugin-task",
+  "version": "1.6.2",
+  "description": "个人任务看板、日历管理、拖选排期和全局 MCP 工具",
+  "private": true,
+  "type": "module",
+  "main": "./index.js",
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./icon": "./icon.svg",
+    "./locale/*.json": "./locale/*.json",
+    "./package.json": "./package.json"
+  },
+  "files": ["index.js", "tasks.js", "mcp.js", "client.js", "cordis.patch.yml", "icon.svg", "locale/*.json"],
+  "dsh": {
+    "bundle": { "patch": "./cordis.patch.yml" },
+    "client": {
+      "platform": "web",
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-layout",
+        "@deepseek-ai/dsh-client-ui-sidebar"
+      ]
+    }
+  }
+}
