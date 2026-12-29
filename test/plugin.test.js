@@ -85,11 +85,93 @@ test('拒绝无效日期和时刻、反向区间、空标题、过期版本和�
   assert.equal((await run('list_tasks', { id })).tasks[0].title, '修订')
 })
 
+function contextHost() {
+  const agents = new Map()
+  return {
+    agents: {
+      get: id => agents.get(id),
+      turnBoundaryOf: session => ({ lastTurn: session.turn, openTurnStartSeq: null }),
+    },
+    add(id, turn = 0) {
+      const session = { id, turn, events: [] }
+      agents.set(id, { session, status: 'idle' })
+      return session
+    },
+    sessionData: {
+      register: def => ({
+        stateOf: session => session.events.reduce(def.apply, def.init({}, session.inherited ?? 0)),
+      }),
+    },
+    systemPrompt: { context(section) { this.section = section } },
+  }
+}
+
+test('同步上下文按会话与首条请求隔离，拒绝旧会话，重载从原生快照恢复', async () => {
+  const domain = memory()
+  const host = contextHost()
+  let handler
+  const ctx = {
+    ...host, logger: console, effect: fn => fn(), tools: { guard() {} },
+    storageDomain: { open: async () => domain },
+    webServer: { register(route) { handler = route.handler } },
+  }
+  const post = async (action, args, kind = 'owner') => {
+    const req = Object.assign([Buffer.from(JSON.stringify({ action, args }))],
+      { method: 'POST', headers: { 'content-type': 'application/json' } })
+    const res = { writeHead(status) { this.status = status }, end(body) { this.data = JSON.parse(body) } }
+    await handler(req, res, { principal: { kind } })
+    return res
+  }
+  await apply(ctx)
+  const a = host.add('a')
+  const b = host.add('b')
+  const old = host.add('old', 2)
+  const question = '只读对比'
+  const args = { sessionId: 'a', from: '2026-12-28', to: '2027-01-03', question }
+  const config = { prompt: '飞书表 A {{literal}}', examples: [question] }
+  await post('sync_settings', config)
+  const prepare = patch => post('prepare_sync', { ...args, ...patch })
+  assert.equal((await post('prepare_sync', args, 'guest')).status, 403)
+  for (const patch of [{ sessionId: old.id }, { sessionId: 'unknown' }, { from: '2026-02-31' },
+    { to: '2026-01-01' }, { question: '其他' }]) {
+    assert.equal((await prepare(patch)).status, 400)
+  }
+  const { requestId } = (await prepare()).data
+  assert.ok(requestId)
+  assert.equal((await prepare()).status, 400)
+  const text = session => ctx.systemPrompt.section.text({ session })
+  assert.equal(ctx.systemPrompt.section.interpolate, false)
+  assert.equal(text(), '')
+  assert.equal(text(a), '')
+  assert.equal(text(old), '')
+  const inbox = rpcId => ({ seq: 0, type: 'agent/inbox/spliced',
+    data: { inserted: [{ source: { kind: 'user', rpcId } }] } })
+  a.events.push(inbox(requestId))
+  await post('sync_settings', { ...config, prompt: '飞书表 B' })
+  const other = (await prepare({ sessionId: 'b' })).data
+  assert.notEqual(other.requestId, requestId)
+  b.events.push(inbox(requestId))
+  assert.equal(text(b), '')
+  b.events[0] = inbox(other.requestId)
+  assert.match(text(b), /飞书表 B/)
+  const snapshot = text(a)
+  assert.ok(snapshot.includes(config.prompt))
+  assert.match(snapshot, /2026-12-28 至 2027-01-03/)
+  assert.doesNotMatch(snapshot, /飞书表 B|只读对比/)
+  a.events.push({ seq: 1, type: 'user/message', data: { source: { kind: 'runtime-context', form: 'snapshot',
+    sections: [{ name: 'personal-tasks-sync', text: snapshot }] } } })
+  await apply(ctx)
+  assert.equal(text({ ...a }), snapshot)
+  assert.equal(text({ ...a, inherited: 2 }), '')
+  assert.equal(text(old), '')
+})
+
 test('看板与 MCP 共用存储，重载保留全局开关，不再处理单独会话设置', async t => {
   const domain = memory()
   let handler, config, guard
   const cleanup = []
   const ctx = {
+    ...contextHost(),
     logger: console, effect: fn => cleanup.push(fn()),
     storageDomain: { open: async () => domain }, webServer: { register(route) {
       assert.equal(route.auth, 'required')
@@ -129,9 +211,21 @@ test('看板与 MCP 共用存储，重载保留全局开关，不再处理单独
 
   await apply(ctx)
   assert.equal((await fetch(url)).status, 403)
-  assert.equal((await snapshot()).taskApi, 5)
+  assert.equal((await snapshot()).taskApi, 7)
   assert.equal((await snapshot()).mcp.enabled, false)
+  const defaults = (await snapshot()).sync
+  assert.match(defaults.prompt, /飞书连接器/)
+  assert.equal(defaults.examples.length, 3)
+  const sync = { prompt: '项目表\n本地 title 对应云端工作项', examples: ['仅比较', '拉取任务'] }
+  assert.equal((await post('sync_settings', { ...sync, enabled: true, examples: [...sync.examples, ' 仅比较 '] })).status, 200)
+  assert.deepEqual((await snapshot()).sync, sync)
+  assert.equal((await snapshot()).mcp.enabled, false)
+  for (const args of [{ prompt: null }, { prompt: 'a'.repeat(8001) }, { examples: ['a\nb'] },
+    { examples: Array(13).fill('提问') }, { examples: ['a'.repeat(401)] }]) {
+    assert.equal((await post('sync_settings', { ...sync, ...args })).status, 400)
+  }
   assert.equal((await post('mcp', { enabled: true })).status, 200)
+  assert.deepEqual((await snapshot()).sync, sync)
   assert.equal((await fetch(config.url)).status, 403)
   assert.equal((await fetch(config.url, { headers: { ...config.headers, origin: 'https://example.org' } })).status, 403)
   assert.equal((await call('initialize', { protocolVersion: '2025-11-25' })).protocolVersion, '2025-11-25')
@@ -158,16 +252,23 @@ test('看板与 MCP 共用存储，重载保留全局开关，不再处理单独
   assert.equal(active.endTime, '')
   assert.match(complete.endTime, /^\d\d:\d\d$/)
   assert.deepEqual((await invoke('list_tasks', { id })).tasks[0], complete)
+  assert.ok(!('sync' in await invoke('list_tasks', {})))
   await invoke('delete_task', { id })
   assert.equal((await snapshot()).count, 0)
   assert.equal((await post('session', { sessionId: 'A', enabled: false })).status, 400)
   assert.equal(guard({ name: publicNames[0] }), undefined)
   await unload()
   assert.equal(config, null)
+  await apply(ctx)
+  assert.deepEqual((await snapshot()).sync, sync)
+  await post('mcp', { enabled: false })
+  assert.deepEqual((await snapshot()).sync, sync)
+  await unload()
   await domain.global.set({ enabled: true, excluded: ['A'] })
   assert.deepEqual(domain.global.get(), { enabled: true })
   await apply(ctx)
   assert.ok(config)
+  assert.deepEqual((await snapshot()).sync, defaults)
   assert.deepEqual((await snapshot()).mcp, { enabled: true, state: 'connected', count: 4 })
   assert.equal(guard({ agent: { session: { id: 'A' } }, name: publicNames[0] }), undefined)
   await post('mcp', { enabled: false })
@@ -207,8 +308,11 @@ function clientApi(fetch, ...states) {
     },
     useRef: value => ({ current: value }), useEffect() {},
   }
-  const window = { __ModuleLoader__: { load({ factory }) { factory(() => react) } } }
-  runInNewContext(src.replace('const css =', 'inspect({ range, daysIn, barSpan, halfDaySpan, RangePicker, WeekTimeline, DayBoard, TaskLabel, Board, Editor, Calendar, DayDetails, Settings, calendarWeeks, request }); const css ='), {
+  const window = { __ModuleLoader__: { load({ factory }) {
+    const plugin = factory(() => react)
+    api.plugin = plugin
+  } } }
+  runInNewContext(src.replace('const css =', 'inspect({ range, daysIn, barSpan, halfDaySpan, RangePicker, WeekTimeline, DayBoard, TaskLabel, Board, Editor, Calendar, DayDetails, Settings, SyncSettings, askAI, calendarWeeks, request }); const css ='), {
     window, inspect(value) { api = value }, fetch, AbortSignal,
     FormData: class {
       constructor(values) { this.values = values }
@@ -241,6 +345,95 @@ function nodes(root, match) {
   if (!root || typeof root !== 'object') return []
   return [...(match(root) ? [root] : []), ...nodes(root.children, match)]
 }
+
+test('同步设置编辑多行提示词及示例，保存时过滤空白，清空示例仍可进入设置', () => {
+  const sync = { prompt: '表格 A\n任务名 → 主题', examples: ['拉取', '推送'] }
+  let saved
+  const form = clientApi().SyncSettings({ sync, submit(action, args) { saved = { action, ...args } } })
+  const fields = nodes(form, n => n.tag === 'textarea')
+  assert.deepEqual(fields.map(n => n.props.defaultValue), [sync.prompt, '拉取\n推送'])
+  nodes(form, n => n.tag === 'form')[0].props.onSubmit({ preventDefault() {},
+    currentTarget: { prompt: sync.prompt, examples: ' 拉取 \r\n\r\n推送 ' } })
+  assert.equal(saved.action, 'sync_settings')
+  assert.equal(saved.prompt, sync.prompt)
+  assert.deepEqual([...saved.examples], sync.examples)
+  const key = '2026-11-06&to=2026-11-06'
+  const view = clientApi(undefined, 'day', '2026-11-06', { key, tasks: [], mcp: {}, sync: { prompt: '', examples: [] } }).Board()
+  assert.equal(nodes(view, n => n.props?.className === 'pt-question').length, 0)
+  assert.equal(nodes(view, n => n.props?.className === 'pt-sync-config').length, 1)
+})
+
+test('点击日周月示例直接调用 DSH 新会话，发送一次选中问题，受理后跳转，不拼入任务内容', async () => {
+  const sync = { prompt: '飞书多维表格 A\n本地标题 → 工作项', examples: ['只读对比', '同步到本地'] }
+  const date = '2026-12-31'
+  for (const mode of ['day', 'week', 'month']) {
+    const { from, to } = clientApi().range(date, mode)
+    const data = { key: from + '&to=' + to, sync, mcp: { state: 'connected' },
+      tasks: [{ title: '私人事项', note: '不要发出' }] }
+    const api = clientApi(async (path, options) => {
+      calls.push('prepare')
+      assert.equal(path, '/personal-tasks')
+      assert.deepEqual(JSON.parse(options.body), { action: 'prepare_sync',
+        args: { sessionId: 'fresh', question: '同步到本地', from, to } })
+      return Response.json({ requestId: 'request-1' })
+    }, mode, date, data)
+    let panel
+    const calls = []
+    const session = {
+      getSnapshot: () => ({ openState: 'open' }),
+      async prompt(content, mode, signal, requestId) {
+        calls.push('prompt')
+        assert.equal(mode, 'queue')
+        assert.equal(content.length, 1)
+        assert.equal(content[0].type, 'text')
+        assert.equal(content[0].text, '同步到本地')
+        assert.equal(requestId, 'request-1')
+        return { ok: true, value: { accepted: true } }
+      },
+    }
+    api.plugin.apply({
+      effect() {},
+      slots: { inject: (_, fn) => fn(), register(o, component) { if (o.name === 'main') panel = component } },
+      sessions: {
+        async create() { calls.push('create'); return 'fresh' },
+        async using(id, options, invoke) {
+          assert.equal(id, 'fresh')
+          await invoke({ binding: { session } })
+          calls.push('released')
+        },
+      },
+      uiWorkspace: { openSession(id) { calls.push('open:' + id) } },
+    })
+    const root = panel()
+    const buttons = nodes(root.tag(root.props), n => n.props?.className === 'pt-question')
+    assert.equal(buttons.length, 2)
+    assert.deepEqual(calls, [])
+    await Promise.all([buttons[1].props.onClick(), buttons[0].props.onClick()])
+    assert.deepEqual(calls, ['create', 'prepare', 'prompt', 'open:fresh', 'released'])
+  }
+})
+
+test('DSH 打开失败或拒绝提问时不跳转，受理后导航失败明确提示避免重复发送', async () => {
+  const { askAI } = clientApi(async () => Response.json({ requestId: 'request-1' }))
+  const period = { from: '2026-12-28', to: '2027-01-03' }
+  let opened = 0
+  let prompted = 0
+  const session = { getSnapshot: () => ({ openState: 'error' }),
+    async prompt() { prompted++; return { ok: false, error: { message: '模型不可用' } } } }
+  const ctx = { sessions: { create: async () => 's', using: (_, options, fn) => fn({ binding: { session } }) },
+    uiWorkspace: { openSession() { opened++; throw new Error() } } }
+  await assert.rejects(askAI(ctx, '测试', period), /无法打开/)
+  assert.equal(prompted, 0)
+  session.getSnapshot = () => ({ openState: 'open' })
+  const failed = clientApi(async () => Response.json({ error: '准备失败' }, { status: 400 }))
+  await assert.rejects(failed.askAI(ctx, '测试', period), /准备失败/)
+  assert.equal(prompted, 0)
+  await assert.rejects(askAI(ctx, '测试', period), /模型不可用/)
+  assert.equal(opened, 0)
+  session.prompt = async () => ({ ok: true })
+  await assert.rejects(askAI(ctx, '测试', period), /提问已发送/)
+  assert.equal(opened, 1)
+})
 
 test('只保留日周月导航，日周共用拖选面板，月视图直接打开日历', () => {
   const date = '2026-11-06'
@@ -524,10 +717,10 @@ test('日视图按半小时正反拖选，单击不指定时刻，24 点落在�
 test('旧服务响应在打开表单前提示完整重启，兼容服务可正常读取', async () => {
   const api = clientApi(async () => Response.json({ tasks: [], running: null }))
   await assert.rejects(api.request('?from=2026-12-30&to=2026-12-31'), /完全退出/)
-  const old = clientApi(async () => Response.json({ taskApi: 4, tasks: [] }))
+  const old = clientApi(async () => Response.json({ taskApi: 6, tasks: [] }))
   await assert.rejects(old.request(''), /完全退出/)
-  const current = clientApi(async () => Response.json({ taskApi: 5, tasks: [] }))
-  assert.equal((await current.request('')).taskApi, 5)
+  const current = clientApi(async () => Response.json({ taskApi: 7, tasks: [] }))
+  assert.equal((await current.request('')).taskApi, 7)
 })
 
 test('日历按周切分任务，折叠多余条目，日期可展开全部详情且支持筛选', () => {

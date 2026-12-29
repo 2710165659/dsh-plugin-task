@@ -63,7 +63,7 @@ async function rpc(message, execute) {
     const versions = ['2025-11-25', '2025-06-18', '2025-03-26']
     return { result: {
       protocolVersion: versions.includes(params?.protocolVersion) ? params.protocolVersion : versions[0],
-      capabilities: { tools: {} }, serverInfo: { name: serverName, version: '1.6.2' },
+      capabilities: { tools: {} }, serverInfo: { name: serverName, version: '0.1.0' },
     } }
   }
   if (method === 'ping') return { result: {} }

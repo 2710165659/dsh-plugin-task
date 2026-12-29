@@ -9,6 +9,8 @@ window.__ModuleLoader__.load({
     const icons = {
       tasks: 'M3 6l2 2 4-5 M12 6h9 M3 14l2 2 4-5 M12 14h9 M3 21h18',
       plus: 'M12 5v14 M5 12h14',
+      spark: 'M10 4Q10 12 2 13Q10 14 10 22Q11 14 19 13Q11 12 10 4Z M19 2v6 M16 5h6',
+      sliders: 'M3 7h3m5 0h10M3 17h10m5 0h3 M11 7a2.5 2.5 0 1 1-5 0 2.5 2.5 0 1 1 5 0 M18 17a2.5 2.5 0 1 1-5 0 2.5 2.5 0 1 1 5 0',
       start: 'M7 4.5 19 12 7 19.5Z',
       finish: 'M4 12.5 9.5 18 20 6.5',
       left: 'M15 5l-7 7 7 7', right: 'M9 5l7 7-7 7', close: 'M6 6l12 12 M6 18L18 6',
@@ -96,7 +98,7 @@ window.__ModuleLoader__.load({
         body: JSON.stringify(body) } : { cache: 'no-store' }
       const response = await fetch(ROUTE + path, { ...options, signal: AbortSignal.timeout(10000) })
       const value = await response.json().catch(() => null)
-      if (value?.error === '操作或参数无效' || (response.ok && !body && value?.taskApi !== 5)) {
+      if (value?.error === '操作或参数无效' || (response.ok && !body && value?.taskApi !== 7)) {
         throw new Error(restartHint)
       }
       if (!response.ok || !value) throw new Error(value?.error || '未能连接任务管理服务，请检查插件状态')
@@ -203,6 +205,48 @@ window.__ModuleLoader__.load({
         enabled && ['failed', 'closed'].includes(state) &&
           h('button', { className: 'pt-primary', disabled: busy, onClick: () => submit('retry', {}) }, '重新连接'),
         error && h('p', { role: 'alert' }, error))
+    }
+
+    function SyncSettings({ sync, close, submit, busy, error }) {
+      function save(e) {
+        e.preventDefault()
+        const form = new FormData(e.currentTarget)
+        const examples = form.get('examples').split(/\r?\n/).map(line => line.trim()).filter(Boolean)
+        submit('sync_settings', { prompt: form.get('prompt'), examples }, close)
+      }
+      return h(Modal, { title: 'AI 同步设置', close, busy },
+        h('form', { className: 'pt-sync-form', onSubmit: save },
+          h('p', null, '点击示例后，新会话只发送所选问题。提示词和看板日期范围可在「已注入上下文」中展开查看，请勿填写密钥。'),
+          h('label', null, '提示词', h('textarea', { name: 'prompt', rows: 9, maxLength: 8000,
+            defaultValue: sync.prompt, placeholder: '填写多维表格链接、字段映射、状态对应和去重规则' })),
+          h('label', null, '示例提问', h('textarea', { name: 'examples', rows: 4,
+            defaultValue: sync.examples.join('\n'), placeholder: '例如：只对比本地和飞书的差异' }),
+          h('small', null, '每行一个，最多 12 个，每个最多 400 字。清空后隐藏示例。')),
+          error && h('p', { role: 'alert' }, error),
+          h('div', { className: 'pt-actions' },
+            h('button', { type: 'button', disabled: busy, onClick: close }, '取消'),
+            h('button', { type: 'submit', className: 'pt-primary', disabled: busy }, '保存'))))
+    }
+
+    async function askAI(ctx, question, { from, to }) {
+      // A fresh session keeps unrelated conversations and unsent drafts untouched.
+      const id = await ctx.sessions.create()
+      await ctx.sessions.using(id, { source: 'controllerOperation' }, async reference => {
+        const session = reference.binding.session
+        const state = session.getSnapshot()
+        if (state.openState !== 'open') throw new Error(state.openError?.message || '无法打开 AI 会话')
+        const { requestId } = await request('', {
+          action: 'prepare_sync', args: { sessionId: id, question, from, to },
+        })
+        if (!requestId) throw new Error('同步上下文未就绪，请重试')
+        const result = await session.prompt([{ type: 'text', text: question }], 'queue', undefined, requestId)
+        if (!result.ok) throw new Error(result.error?.message || 'AI 未接收提问')
+        try {
+          ctx.uiWorkspace.openSession(id)
+        } catch {
+          throw new Error('提问已发送，请从会话列表查看结果，无需重复发送。')
+        }
+      })
     }
 
     function taskAction(item, submit, busy) {
@@ -451,7 +495,7 @@ window.__ModuleLoader__.load({
           h('button', { className: 'pt-primary', disabled: busy, onClick: () => add('todo', day) }, icon('plus'), '新建任务')))
     }
 
-    function Board() {
+    function Board({ ask } = {}) {
       const [mode, setMode] = useState('week')
       const [date, setDate] = useState(() => iso(new Date()))
       const [snapshot, setSnapshot] = useState(null)
@@ -462,6 +506,8 @@ window.__ModuleLoader__.load({
       const [error, setError] = useState('')
       const [readError, setReadError] = useState('')
       const sequence = useRef(0)
+      const sending = useRef(false)
+      const [asking, setAsking] = useState(null)
       const period = range(date, mode)
       const key = period.from + '&to=' + period.to
       const data = snapshot?.key === key ? snapshot : null
@@ -520,6 +566,22 @@ window.__ModuleLoader__.load({
         open({ status, date: start || fallback, until: end, times })
       }
       function edit(item) { open({ item }) }
+      async function askQuestion(question) {
+        if (busy || sending.current) return
+        sending.current = true
+        setAsking(question)
+        setBusy(true)
+        setError('')
+        try {
+          await ask(question, period)
+        } catch (e) {
+          setError(e?.message || '无法发送提问，请检查 DSH 会话连接。')
+        } finally {
+          sending.current = false
+          setAsking(null)
+          setBusy(false)
+        }
+      }
       const query = search.trim().toLowerCase()
       const filtered = data?.tasks.filter(t => (t.title + '\n' + t.note).toLowerCase().includes(query)) || []
       const shared = { busy, submit, close, error }
@@ -548,6 +610,18 @@ window.__ModuleLoader__.load({
           readError && h('div', { role: 'alert', className: 'pt-line' }, readError, h('button', { onClick: refresh }, '重试')),
           !data && !readError && h('p', null, '正在读取任务…'),
           !modal && error && h('div', { role: 'alert', className: 'pt-line' }, error, button('关闭提示', 'close', () => setError(''))),
+          data?.sync && h('section', { className: 'pt-sync', 'aria-label': 'AI 同步' },
+            h('div', { className: 'pt-questions' },
+              h('strong', null, icon('spark'), '示例提问'),
+              data.sync.examples.map(question => h('button', {
+                key: question, type: 'button', className: 'pt-question', disabled: busy,
+                title: '在新会话中提问：' + question, onClick: () => askQuestion(question),
+              }, h('span', null, asking === question ? '正在发送…' : question))),
+              !data.sync.examples.length && h('small', null, '在同步设置中添加常用提问'),
+              h('button', { type: 'button', className: 'pt-sync-config', disabled: busy,
+                onClick: () => open({ sync: data.sync }) }, icon('sliders'), '同步设置')),
+            data.sync.examples.length > 0 && data.mcp.state !== 'connected' &&
+              h('p', null, '同步本地任务需要先在「MCP 设置」中连接任务工具。')),
           data && h('div', { className: 'pt-line pt-heading' },
             h('h3', null, mode === 'month' ? '任务日历' : '任务看板', h('small', null, filtered.length + ' 项')),
             h('label', { className: 'pt-search' }, icon('search'), h('input', { type: 'search', value: search,
@@ -558,6 +632,7 @@ window.__ModuleLoader__.load({
             : h(WeekTimeline, { ...board, period, filter, setFilter, today: data.today,
               openDay: key => { setDate(key); setMode('day') } })),
           modal && (modal.day ? h(DayDetails, { ...board, day: modal.day, filter, close, error })
+            : modal.sync ? h(SyncSettings, { ...shared, sync: modal.sync })
             : modal.settings
             ? h(Settings, { ...shared, mcp: data.mcp })
             : h(Editor, { ...shared, ...modal }))))
@@ -610,6 +685,19 @@ window.__ModuleLoader__.load({
 .pt-line {justify-content:space-between}
 .pt-top {margin-bottom:26px;flex-wrap:wrap}
 .pt-toolbar {margin-bottom:16px;gap:12px;flex-wrap:wrap}
+.pt-sync {border-block:1px solid var(--line);padding:12px 0}
+.pt-questions,.pt-questions strong {display:flex;align-items:center;gap:8px}
+.pt-questions {flex-wrap:wrap;font-size:13px}
+.pt-questions strong {gap:5px;margin-right:4px}
+.pt-questions strong svg {color:var(--blue)}
+.pt-questions .pt-question {max-width:100%;min-height:29px;background:var(--tint);color:var(--blue);border-radius:16px;padding:4px 12px}
+.pt-question span {overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.pt-questions .pt-question:enabled:hover {border-color:var(--blue);background:var(--tint)}
+.pt-questions .pt-sync-config {margin-left:auto;color:var(--muted);padding:0 6px}
+.pt-sync p {margin:6px 0 0;font-size:12px}
+.pt-root dialog:has(.pt-sync-form) {width:min(600px,94vw)}
+.pt-sync-form textarea {line-height:1.6}
+.pt-sync-form small {margin:0}
 .pt-tabs {gap:0;background:var(--shade);padding:3px;border-radius:9px}
 .pt-tabs button {padding:0 17px;min-height:27px;color:var(--muted);border-radius:6px}
 .pt-tabs button[aria-pressed=true] {background:var(--paper);color:var(--blue);box-shadow:0 1px 4px #0001;font-weight:600}
@@ -789,7 +877,7 @@ window.__ModuleLoader__.load({
 `
 
     return {
-      inject: ['slots'],
+      inject: ['slots', 'sessions', 'uiWorkspace'],
       apply(ctx) {
         ctx.effect(() => {
           const tag = document.createElement('style')
@@ -798,7 +886,8 @@ window.__ModuleLoader__.load({
           document.head.appendChild(tag)
           return () => tag.remove()
         }, 'personal tasks: styles')
-        ctx.slots.inject('main', () => ctx.slots.register({ name: 'main', key: ID }, Board))
+        const ask = (question, period) => askAI(ctx, question, period)
+        ctx.slots.inject('main', () => ctx.slots.register({ name: 'main', key: ID }, () => h(Board, { ask })))
         ctx.slots.inject('sidebar.panellist', () => ctx.slots.register({
           name: 'sidebar.panellist', id: ID, label: () => '任务管理', order: 20,
         }, ({ size }) => icon('tasks', size)))
