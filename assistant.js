@@ -66,7 +66,7 @@ export function taskAssistant(ctx, settings, execute) {
         assistant.prompt,
         '本地今天为 ' + day() + '。' + (period ? '看板选中日期 ' + period.date + '，范围 ' + period.from + ' 至 ' + period.to + '。' : ''),
         '操作个人看板请使用 personal_tasks 的 list_tasks、create_task、update_task、delete_task 工具。' +
-        '待规划使用 kind=plan，不带状态和日期。已排期任务使用 kind=task，状态为 todo 或 done，全天为 00:00 至 23:59。' +
+        '备忘使用 kind=plan，不带状态和日期。已排期任务使用 kind=task，状态为 todo 或 done，全天为 00:00 至 23:59。' +
         '不要直接操作任务存储文件。工具未连接时说明情况。',
       ].filter(Boolean).join('\n\n')
     },

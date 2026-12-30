@@ -1,7 +1,7 @@
 {
   "name": "@local/dsh-plugin-task",
-  "version": "0.2.0",
-  "description": "个人任务清单、日历、DSH 任务助手和全局 MCP 任务管理",
+  "version": "0.3.0",
+  "description": "个人任务清单、备忘、日历、DSH 任务助手和全局 MCP 任务管理",
   "private": true,
   "type": "module",
   "main": "./index.js",
@@ -20,6 +20,7 @@
       "inject": [
         "@deepseek-ai/dsh-client-ui-layout",
         "@deepseek-ai/dsh-client-ui-sidebar",
+        "@deepseek-ai/dsh-client-ui-sidebar-right",
         "@deepseek-ai/dsh-api-session-controller",
         "@deepseek-ai/dsh-client-ui-session",
         "@deepseek-ai/dsh-client-ui-conversation",

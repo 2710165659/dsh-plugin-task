@@ -453,7 +453,7 @@ test('客户端注册同一面板的侧栏入口与主视图，周从星期一�
   })
   assert.ok(plugin.inject.includes('uiConversation'))
   const slots = {}
-  plugin.apply({ effect() {}, slots: { inject: (_, fn) => { const result = fn(); if (result?.next) Array.from(result) }, register: o => { slots[o.name] = o } } })
+  plugin.apply({ inject() {}, effect() {}, slots: { inject: (_, fn) => { const result = fn(); if (result?.next) Array.from(result) }, register: o => { slots[o.name] = o } } })
   assert.equal(slots.main.children['personal-tasks.conversation'].scope, 'session')
   assert.ok(slots['personal-tasks.conversation'])
   assert.equal(slots['sidebar.panellist'].label(), '任务管理')
@@ -502,7 +502,7 @@ function clientApi(fetch, ...states) {
     const plugin = factory(() => react)
     api.plugin = plugin
   } } }
-  runInNewContext(src.replace('const css =', 'inspect({ range, move, daysIn, keepOrder, barSpan, DateGrid, TimeGrid, taskHistory, NativeChat, BoundChat, ChatView, Assistant, DrawerHandle, releaseChat, WeeklyList, PlanEditor, StatusFilters, Board, Editor, Calendar, DayDetails, Settings, calendarWeeks, request }); const css ='), {
+  runInNewContext(src.replace('const css =', 'inspect({ range, move, daysIn, keepOrder, barSpan, DateGrid, TimeGrid, taskHistory, NativeChat, BoundChat, ChatView, Assistant, DrawerHandle, releaseChat, WeeklyList, InlineEntry, MemoDateButton, MemoSchedule, StatusFilters, Board, Editor, Calendar, DayDetails, Settings, calendarWeeks, request }); const css ='), {
     window, document, inspect(value) { api = value }, fetch, AbortSignal, setInterval() {}, clearInterval() {},
     FormData: class {
       constructor(values) { this.values = values }
@@ -522,6 +522,8 @@ function clientApi(fetch, ...states) {
       if (timer.at <= now) { timers.delete(id); timer.fn() }
     }
   }
+  api.renderDateButton = props => { index = 0; return api.MemoDateButton(props) }
+  api.renderSchedule = props => { index = 0; return api.MemoSchedule(props) }
   api.renderAssistant = props => { index = 0; return api.Assistant(props) }
   api.renderSettings = props => { index = 0; return api.Settings(props) }
   api.renderChat = props => { index = 0; return api.BoundChat(props) }
@@ -791,27 +793,94 @@ test('点击清单日期打开单日详情，卡片、日期和取消拖动都�
   assert.equal(added, undefined)
 })
 
-test('保留清单和日历两个主视图，均能新建任务和打开助手', () => {
+test('主视图按清单、备忘、日历排列，只有日历保留顶部新建，三页均可打开助手', () => {
   const date = '2026-11-06'
   const initial = clientApi().Board()
   assert.equal(nodes(initial, n => n.props?.['aria-pressed'])[0].props.key, 'list')
   for (const [mode, key, components] of [
     ['month', '2026-11-01&to=2026-11-30', ['Calendar']],
     ['list', '2026-11-02&to=2026-11-08&view=list', ['WeeklyList']],
+    ['memo', '2026-11-02&to=2026-11-08&view=list', ['WeeklyList']],
   ]) {
     const api = clientApi(undefined, mode, date, { key, today: date, tasks: [], mcp: { state: 'disabled' } })
     const view = api.Board()
     const create = nodes(view, n => n.tag === 'button' && n.children.includes('新建任务'))
-    assert.equal(create.length, 1)
-    assert.equal(create[0].props.disabled, false)
-    const tabs = nodes(view, n => n.tag === 'button' && n.props?.['aria-pressed'] !== undefined)
-    assert.deepEqual(tabs.map(t => t.children[0]), ['清单', '日历'])
+    assert.equal(create.length, mode === 'month' ? 1 : 0)
+    if (create.length) assert.equal(create[0].props.disabled, false)
+    const tabs = nodes(withClass(view, 'pt-tabs')[0], n => n.tag === 'button')
+    assert.deepEqual(tabs.map(t => t.children[0]), ['清单', '备忘', '日历'])
     assert.deepEqual(tabs.filter(t => t.props['aria-pressed']).map(t => t.props.key), [mode])
     const panels = nodes(view, n => typeof n.tag === 'function')
     assert.deepEqual(panels.map(n => n.tag.name), components)
     assert.doesNotMatch(JSON.stringify(view), /日历查看/)
     assert.equal(nodes(view, n => n.tag === 'button' && n.children.includes('AI 助手')).length, 1)
   }
+})
+
+test('清单和会话快捷清单可隐藏已完成，和搜索、日期计数及当天详情保持一致', () => {
+  const date = '2026-11-02'
+  const item = { startDate: date, endDate: date, startTime: '00:00', endTime: '23:59', note: '' }
+  const tasks = [
+    { ...item, id: '1', status: 'todo', title: '整理文档' },
+    { ...item, id: '2', status: 'done', title: '归档文档', endDate: '2026-11-03' },
+    { ...item, id: '3', status: 'todo', title: '周会' },
+  ]
+  const snapshot = { key: '2026-11-02&to=2026-11-08&view=list', tasks, today: date }
+  for (const side of [false, true]) {
+    const api = clientApi(undefined, 'list', date, snapshot, '文档')
+    const board = () => api.renderBoard({ side })
+    const toggle = () => withClass(board(), 'pt-hide-done')[0].props
+    const list = () => nodes(board(), n => n.tag === api.WeeklyList)[0].props
+    assert.equal(toggle()['aria-pressed'], false)
+    assert.deepEqual(list().tasks.map(t => t.id), ['1', '2'])
+    toggle().onClick()
+    assert.equal(toggle().title, '显示已完成')
+    assert.deepEqual(list().tasks.map(t => t.id), ['1'])
+    const week = api.WeeklyList(list())
+    const dates = withClass(week, 'pt-log-date')
+    assert.deepEqual(dates.slice(0, 2).map(d => nodes(d, n => n.tag === 'small')[0].children[0]), [1, 0])
+    dates[0].props.onClick()
+    const day = nodes(board(), n => n.tag === api.DayDetails)[0].props
+    assert.deepEqual(day.tasks.map(t => t.id), ['1'])
+    day.close()
+    toggle().onClick()
+    assert.equal(toggle().title, '隐藏已完成')
+    assert.deepEqual(list().tasks.map(t => t.id), ['1', '2'])
+    assert.equal(tasks[1].status, 'done')
+  }
+})
+
+test('切换和加载期间保持同一组顶部标签，清单隐藏已完成不更改备忘和日历筛选', () => {
+  const date = '2026-11-02'
+  const tasks = [{ id: '1', status: 'done', title: '已完成', note: '' }]
+  const page = { date, filter: 'done', snapshot: { key: '2026-11-02&to=2026-11-08&view=list',
+    tasks, plans: [{ kind: 'plan', title: '备忘', note: '' }] } }
+  const api = clientApi()
+  const render = () => api.renderBoard({ page })
+  const tabs = tree => {
+    const header = withClass(tree, 'pt-header')[0]
+    const toolbar = withClass(header, 'pt-toolbar')[0]
+    const entries = nodes(withClass(toolbar, 'pt-tabs')[0], n => n.tag === 'button')
+    assert.deepEqual(entries.map(n => n.props.key), ['list', 'memo', 'month'])
+    return entries
+  }
+  withClass(render(), 'pt-hide-done')[0].props.onClick()
+  tabs(render())[1].props.onClick()
+  const memo = render()
+  assert.equal(withClass(memo, 'pt-hide-done').length, 0)
+  assert.equal(nodes(memo, n => n.tag === api.WeeklyList)[0].props.plans.length, 1)
+  tabs(memo)[2].props.onClick()
+  const loading = render()
+  assert.equal(tabs(loading)[2].props['aria-pressed'], true)
+  assert.equal(withClass(loading, 'pt-hide-done').length, 0)
+  assert.equal(nodes(loading, n => n.tag === api.Calendar).length, 0)
+  page.snapshot = { key: '2026-11-01&to=2026-11-30', tasks }
+  const month = render()
+  const calendar = nodes(month, n => n.tag === api.Calendar)[0].props
+  assert.equal(calendar.filter, 'done')
+  assert.equal(calendar.tasks.length, 1)
+  tabs(month)[0].props.onClick()
+  assert.equal(withClass(render(), 'pt-hide-done')[0].props['aria-pressed'], true)
 })
 
 test('Ctrl+Z 仅在看板撤销，保留输入框、助手和弹窗的快捷键，离开即清理', async () => {
@@ -851,26 +920,92 @@ test('Ctrl+Z 仅在看板撤销，保留输入框、助手和弹窗的快捷键�
   assert.equal(modal.listeners.keydown, undefined)
 })
 
-test('清单右上角新建任务打开排期弹窗，跨周新建后定位到目标周', async () => {
+test('每列原地添加，回车连续录入，单个保存按钮默认待办，跨周后定位目标周', async () => {
   const date = '2035-11-06'
   const { from, to } = clientApi().range(date, 'list')
   const data = { key: from + '&to=' + to + '&view=list', tasks: [], mcp: {} }
+  const writes = []
   const api = clientApi(async (_, options) => {
+    if (!options.body) return Response.json({ ...data, taskApi: 12 })
     const { action, args } = JSON.parse(options.body)
     assert.equal(action, 'create_task')
-    return Response.json(args)
+    writes.push(args)
+    return Response.json({ ...args, id: 'new' })
   }, 'list', date, data)
-  const view = api.renderBoard()
-  nodes(view, n => n.tag === 'button' && n.children.includes('新建任务'))[0].props.onClick()
-  const editor = nodes(api.renderBoard(), n => n.tag === api.Editor)[0]
-  assert.equal(editor.props.date, date)
-  const form = api.Editor(editor.props)
-  assert.deepEqual(nodes(form, n => n.props?.type === 'submit').map(n => n.props.value), ['todo', 'done'])
+  const list = () => nodes(api.renderBoard(), n => n.tag === api.WeeklyList)[0].props
+  const week = () => api.WeeklyList(list())
+  assert.equal(withClass(week(), 'pt-add').length, 7)
+  withClass(week(), 'pt-add')[1].props.onClick()
+  assert.equal(nodes(api.renderBoard(), n => n.tag === api.Editor).length, 0)
+  const entry = () => nodes(week(), n => n.tag === api.InlineEntry)[0].props
+  const inline = api.InlineEntry(entry())
+  const area = nodes(inline, n => n.tag === 'textarea')[0].props
+  const input = { value: '开会\n会议室', setCustomValidity(message) { this.error = message },
+    reportValidity() { return !this.error }, dataset: {}, focus() { this.focused = true } }
+  area.onInput({ currentTarget: input })
+  const enter = { key: 'Enter', currentTarget: input, preventDefault() {} }
+  area.onKeyDown({ ...enter, nativeEvent: { isComposing: true } })
+  area.onKeyDown({ ...enter, shiftKey: true })
+  assert.equal(writes.length, 0)
+  await area.onKeyDown(enter)
+  assert.deepEqual(writes[0], { title: '开会', note: '会议室', startDate: date, endDate: date,
+    status: 'todo', startTime: '00:00', endTime: '23:59' })
+  assert.equal(input.focused, true)
+  assert.equal(input.dataset.createdTask, 'new')
+  assert.equal(entry().draft.buffer.text, '')
   const next = api.move(date, 'week', 1)
-  await editor.props.submit('create_task', { title: '跨周任务', startDate: next, endDate: next, status: 'todo' }, editor.props.close)
-  const saved = api.renderBoard()
-  assert.equal(nodes(saved, n => n.tag === api.Editor).length, 0)
-  assert.equal(nodes(saved, n => n.props?.type === 'date')[0].props.value, next)
+  entry().changeDates({ ...entry().draft.buffer.dates, startDate: next, endDate: next })
+  const form = api.InlineEntry(entry())
+  nodes(form, n => n.tag === 'textarea')[0].props.ref.current = { ...input, value: '跨周任务' }
+  assert.deepEqual(nodes(form, n => n.props?.type === 'submit').map(n => n.children[0]), ['保存'])
+  await form.props.onSubmit({ preventDefault() {} })
+  assert.equal(writes[1].status, 'todo')
+  assert.equal(list().draft, null)
+  assert.equal(nodes(api.renderBoard(), n => n.props?.type === 'date')[0].props.value, next)
+})
+
+test('跨天新增框铺满所选列，避开最下方的任务，选择新日期时保留正文并重新计算宽度', () => {
+  const today = '2026-12-30'
+  const tomorrow = '2026-12-31'
+  const task = { title: '评审', note: '', startDate: tomorrow, endDate: tomorrow, status: 'todo', startTime: '00:00', endTime: '23:59' }
+  const data = { key: '2026-12-28&to=2027-01-03&view=list', today,
+    tasks: [{ ...task, id: 'a' }, { ...task, id: 'b' }], plans: [] }
+  const api = clientApi(undefined, 'list', today, data)
+  const list = () => nodes(api.renderBoard(), n => n.tag === api.WeeklyList)[0].props
+  const week = () => api.WeeklyList(list())
+  const editorRow = () => withClass(week(), 'pt-add-row').find(row => nodes(row, n => n.tag === api.InlineEntry).length)
+  const editor = () => nodes(editorRow(), n => n.tag === api.InlineEntry)[0].props
+  const grid = withClass(week(), 'pt-log-grid')[0].props
+  const currentTarget = { setPointerCapture() {}, getBoundingClientRect: () => ({ left: 0, width: 700 }) }
+  const pointer = clientX => ({ target: { closest: () => null }, currentTarget, pointerId: 1, isPrimary: true, button: 0, clientX })
+  grid.onPointerDown(pointer(375))
+  grid.onPointerUp(pointer(225))
+  assert.equal(editorRow().props.style.gridColumn, '5 / 9')
+  assert.equal(editorRow().props.style.gridRow, 4)
+  assert.equal(withClass(week(), 'pt-add-row').some(row => row.props.style.gridRow === 4 && row.props.style.gridColumn === '7 / span 2'), false)
+  const form = api.InlineEntry(editor())
+  nodes(form, n => n.tag === 'textarea')[0].props.onInput({ currentTarget: {
+    value: '跨年安排', dataset: {}, setCustomValidity() {} } })
+  editor().changeDates({ ...editor().draft.buffer.dates, startDate: '2026-12-29', endDate: '2027-01-02', endTime: '00:00' })
+  assert.equal(editorRow().props.style.gridColumn, '3 / 11')
+  assert.equal(editor().draft.buffer.text, '跨年安排')
+  editor().changeDates({ ...editor().draft.buffer.dates, startDate: today, endDate: '2027-01-06' })
+  assert.equal(editorRow().props.style.gridColumn, '5 / 15')
+  editor().close()
+  assert.equal(withClass(week(), 'pt-add').length, 7)
+})
+
+test('编辑跨日任务占满首尾两列，半天任务保存时刻不受编辑框宽度影响', () => {
+  const api = clientApi()
+  const period = api.range('2026-12-30', 'list')
+  const item = { id: 'two', title: '跨天', status: 'todo', startDate: '2026-12-30', endDate: '2026-12-31',
+    startTime: '15:30', endTime: '09:00' }
+  const props = { period, tasks: [item], plans: [] }
+  assert.equal(withClass(api.WeeklyList(props), 'pt-log-item')[0].props.style.gridColumn, '6 / 8')
+  const draft = { item, anchor: item.startDate, buffer: { dates: item } }
+  const view = api.WeeklyList({ ...props, draft })
+  assert.equal(withClass(view, 'pt-log-item')[0].props.style.gridColumn, '5 / 9')
+  assert.equal(nodes(view, n => n.tag === api.InlineEntry)[0].props.draft.buffer.dates.startTime, '15:30')
 })
 
 function actionButton(view, label) {
@@ -931,17 +1066,32 @@ test('历史进行中状态读取为待办，保留手工排期并清除自动�
   await assert.rejects(run('update_task', { id: t.id, status: 'doing' }))
 })
 
+function toolbarTarget(selector, index = 0) {
+  const view = clientApi().Board()
+  return nodes(view, n => n.props?.[selector] !== undefined)[index]
+}
+
+function dropHit(target) {
+  const grid = { getBoundingClientRect: () => ({ left: 20, width: 700 }) }
+  const props = target.props
+  return { closest(selector) {
+    if (selector === '.pt-log-grid' && props.className === 'pt-log-day') return grid
+    if (selector === '.pt-week-transfer' && props['data-week']) return { dataset: { week: String(props['data-week']) } }
+    if (selector === '[data-drop-action]' && props['data-drop-action']) return { dataset: { dropAction: props['data-drop-action'] } }
+    if (selector === '[data-drop-day]' && props['data-drop-day'] !== undefined) return { dataset: { dropDay: String(props['data-drop-day']) } }
+    return null
+  } }
+}
+
+function memoTarget() {
+  return withClass(startDockDrag(false).render(), 'pt-drop-zone')[0]
+}
+
 function moveListCard(view, source, target, start = 0, cancel = false) {
   const grid = { getBoundingClientRect: () => ({ left: 20, width: 700 }) }
   const plan = !!source.children[0]
   const day = target.props.className === 'pt-log-day'
-  const transfer = target.props['data-week']
-  const hit = { closest(selector) {
-    if (selector === '.pt-log-grid' && day) return grid
-    if (selector === '.pt-week-transfer' && transfer) return { dataset: { week: String(transfer) } }
-    if (selector === '.pt-tray' && target.props.className === 'pt-tray') return target
-    return null
-  } }
+  const hit = dropHit(target)
   const root = { setPointerCapture() {}, contains: node => node === hit, ownerDocument: { elementFromPoint: () => hit } }
   const currentTarget = {
     closest: selector => selector === '.pt-list' ? root : plan ? null : grid,
@@ -984,15 +1134,15 @@ test('月历的跨周卡片、日期行、状态筛选均无拖动和拉伸，�
   assert.equal(selected, 'done')
 })
 
-test('清单回车添加，兼容中文选词与换行，校验首行和正文并在保存成功后清空', async () => {
+test('备忘回车添加，兼容中文选词与换行，校验首行和正文并在保存成功后清空', async () => {
   const api = clientApi()
   const period = api.range('2026-12-31', 'list')
   const draft = { current: '' }
   let saved, finish
-  const view = api.WeeklyList({ tasks: [], plans: [], period, planDraft: draft,
+  const view = api.WeeklyList({ tasks: [], plans: [], period, memo: true, planDraft: draft,
     submit(action, args, success) { saved = { action, ...args }; finish = success } })
-  assert.equal(nodes(withClass(view, 'pt-tray')[0], n => n.tag === 'button').length, 0)
-  assert.equal(withClass(view, 'pt-log-date').length, 7)
+  assert.equal(nodes(withClass(view, 'pt-memos')[0], n => n.tag === 'button').length, 0)
+  assert.equal(withClass(view, 'pt-log-date').length, 0)
   assert.doesNotMatch(JSON.stringify(view), /本周已完成/)
   const fields = withClass(view, 'pt-quick')[0].props
   const input = { dataset: {}, setCustomValidity(message) { this.error = message }, reportValidity() { return !this.error } }
@@ -1031,7 +1181,7 @@ test('旧条目使用单个多行文本框，任务和待规划可以往返转�
   const run = createTasks(memory().table(), () => new Date(2026, 11, 29, 9).getTime())
   const period = api.range('2026-12-29', 'list')
   const list = () => run('list_tasks', { from: period.from, to: period.to }, 'list')
-  const render = async () => api.WeeklyList({ ...await list(), period, submit: run })
+  const render = async (memo = false) => api.WeeklyList({ ...await list(), period, memo, submit: run })
   const task = await run('create_task', { title: '旧标题', note: '第一段\n第二段',
     startDate: '2026-12-28', endDate: '2026-12-29', startTime: '22:00', endTime: '03:30' })
   let args
@@ -1044,20 +1194,20 @@ test('旧条目使用单个多行文本框，任务和待规划可以往返转�
   assert.equal(args.title, task.title)
   assert.equal(args.note, task.note)
   const card = view => withClass(view, 'pt-list-card')[0]
-  const unplan = view => moveListCard(view, card(view), withClass(view, 'pt-tray')[0])
+  const unplan = view => moveListCard(view, card(view), memoTarget())
   const first = await render()
   const plan = await unplan(first)
   assert.equal(plan.kind, 'plan')
   assert.equal(plan.status, undefined)
   assert.equal(plan.startDate, undefined)
   assert.equal((await run('list_tasks', {})).count, 0)
-  assert.equal(nodes(api.PlanEditor({ item: plan }), n => n.tag === 'textarea')[0].props.defaultValue, text)
+  assert.equal(nodes(api.InlineEntry({ draft: { item: plan, buffer: { dates: {}, text } } }), n => n.tag === 'textarea')[0].props.defaultValue, text)
   await assert.rejects(unplan(first), /修改/)
   await assert.rejects(run('unplan_task', { id: plan.id, version: plan.version }), /类型/)
-  const second = await render()
+  const second = await render(true)
   assert.equal(unplan(second), undefined)
-  const done = await moveListCard(second, card(second), withClass(second, 'pt-log-day')[0])
-  assert.deepEqual(done, { ...task, status: 'done', startDate: period.from, endDate: period.from, startTime: '00:00', endTime: '23:59', version: 3 })
+  const scheduled = await moveListCard(second, card(second), withClass(startDockDrag(true).render(), 'pt-mini-day')[0])
+  assert.deepEqual(scheduled, { ...task, status: 'todo', startDate: period.from, endDate: period.from, startTime: '00:00', endTime: '23:59', version: 3 })
   const third = await render()
   for (const view of [first, second, third]) {
     assert.deepEqual(withClass(view, 'pt-entry-text').map(n => n.children[0]), [text])
@@ -1069,22 +1219,22 @@ test('旧条目使用单个多行文本框，任务和待规划可以往返转�
   assert.deepEqual((await list()).plans, [restored])
 })
 
-test('待规划独立增删改，拖到周完成区只转换一次，仅显示本周任务，移动待办保留状态', async () => {
+test('备忘独立增删改，拖到迷你清单只转换一次，仅显示本周任务，移动待办保留状态', async () => {
   const api = clientApi()
   const db = memory()
   const run = createTasks(db.table())
   const period = api.range('2026-12-31', 'week')
   const list = () => run('list_tasks', { from: period.from, to: period.to }, 'list')
-  const render = async () => api.WeeklyList({ ...await list(), period, submit: run })
+  const render = async (memo = false) => api.WeeklyList({ ...await list(), period, memo, submit: run })
   const plan = await run('create_plan', { title: '想法' })
   assert.equal(plan.kind, 'plan')
   assert.equal(plan.startDate, undefined)
   await assert.rejects(run('create_plan', { title: ' ' }))
-  const form = api.PlanEditor({ item: plan, submit: run })
+  const form = api.InlineEntry({ draft: { item: plan, buffer: { dates: {}, text: plan.title } }, submit: run })
   assert.deepEqual(nodes(form, n => !!n.props?.name).map(n => n.props.name), ['text'])
-  const edited = await nodes(form, n => n.tag === 'form')[0].props.onSubmit({
-    preventDefault() {}, currentTarget: { text: '整理\n附件' },
-  })
+  nodes(form, n => n.tag === 'textarea')[0].props.ref.current = { value: '整理\n附件',
+    setCustomValidity() {}, reportValidity: () => true }
+  const edited = await form.props.onSubmit({ preventDefault() {} })
   await assert.rejects(run('delete_task', { id: plan.id }))
   await assert.rejects(run('update_task', { id: plan.id, status: 'done' }))
   assert.equal((await run('list_tasks', {})).count, 0)
@@ -1093,29 +1243,31 @@ test('待规划独立增删改，拖到周完成区只转换一次，仅显示�
   await run('create_task', { title: '上月任务', startDate: '2026-11-01' })
   const todo = await run('create_task', { title: '这周待办', startDate: '2026-12-30' })
   const view = await render()
-  const cards = withClass(view, 'pt-list-card')
+  const memoView = await render(true)
+  const cards = [...withClass(memoView, 'pt-list-card'), ...withClass(view, 'pt-list-card')]
   const days = withClass(view, 'pt-log-day')
   assert.equal(cards.length, 2)
   assert.equal(days.length, 7)
-  assert.equal(withClass(view, 'pt-tray').length, 1)
+  assert.equal(withClass(view, 'pt-memos').length, 0)
   assert.doesNotMatch(JSON.stringify(view), /全部未完成|上月任务/)
-  assert.equal(moveListCard(view, cards[0], withClass(view, 'pt-tray')[0]), undefined)
-  const completed = await moveListCard(view, cards[0], days[4])
-  assert.equal(completed.id, plan.id)
-  assert.equal(completed.note, '附件')
-  assert.equal(completed.kind, undefined)
-  assert.deepEqual([completed.startDate, completed.endDate, completed.completedOn],
-    ['2027-01-01', '2027-01-01', undefined])
-  await assert.rejects(moveListCard(view, cards[0], days[3]), /修改/)
+  assert.equal(moveListCard(memoView, cards[0], memoTarget()), undefined)
+  const mini = withClass(startDockDrag(true).render(), 'pt-mini-day')
+  const scheduled = await moveListCard(memoView, cards[0], mini[4])
+  assert.equal(scheduled.id, plan.id)
+  assert.equal(scheduled.note, '附件')
+  assert.equal(scheduled.kind, undefined)
+  assert.deepEqual([scheduled.startDate, scheduled.endDate, scheduled.status],
+    ['2027-01-01', '2027-01-01', 'todo'])
+  await assert.rejects(moveListCard(memoView, cards[0], mini[3]), /修改/)
   assert.equal((await list()).plans.length, 0)
   const moved = await moveListCard(view, cards[1], days[0], 250)
   assert.deepEqual(moved, { ...todo, version: 2, startDate: period.from, endDate: period.from })
   assert.equal((await list()).tasks.length, 2)
   const current = await render()
-  assert.equal(withClass(current, 'pt-todo').length, 1)
-  assert.equal(withClass(current, 'pt-done').length, 1)
+  assert.equal(withClass(current, 'pt-todo').length, 2)
+  assert.equal(withClass(current, 'pt-done').length, 0)
   const row = withClass(current, 'pt-log-item')[0]
-  const restored = await moveListCard(current, withClass(row, 'pt-list-card')[0], withClass(current, 'pt-tray')[0])
+  const restored = await moveListCard(current, withClass(row, 'pt-list-card')[0], memoTarget())
   assert.equal(restored.kind, 'plan')
   await assert.rejects(run('complete_on', { id: restored.id, version: 3, date: '2026-02-31' }))
   await assert.rejects(run('complete_on', { id: restored.id, date: period.from }))
@@ -1142,6 +1294,448 @@ test('拖动和刷新保留既有条目顺序，重新进入后按日期排序�
   assert.deepEqual(api.keepOrder(new Map(), sorted), [second, moved])
   const extra = await run('create_task', { title: '新增', startDate: period.from })
   assert.deepEqual(api.keepOrder(order, [extra, second, moved]), [moved, second, extra])
+})
+
+test('会话工具栏注册快捷清单，调用宿主右侧标签页，窄面板定位今天且不嵌套助手', () => {
+  const api = clientApi()
+  let tab, opened
+  const slots = {}
+  const scope = {
+    effect: run => run(),
+    sidebarRightTabs: { register(definition) { tab = definition } },
+    sidebarRight: { openTab(kind) { opened = kind } },
+    slots: {
+      inject(_, fn) { fn() },
+      register(options, render) { slots[options.name] = { ...options, render } },
+    },
+  }
+  api.plugin.apply({ ...scope, effect() {}, inject(names, fn) {
+    assert.deepEqual([...names], ['sidebarRight', 'sidebarRightTabs'])
+    fn(scope)
+  } })
+  const utility = slots['conversation.session.header.utilities']
+  assert.ok(utility.order < -10)
+  assert.equal(utility.render({ sessionId: 'session-personal-tasks-123' }), null)
+  utility.render({ sessionId: 'ordinary-session' }).props.onClick()
+  assert.equal(opened, tab.kind)
+  assert.equal(tab.title(), '清单')
+  assert.equal(tab.keepMounted, true)
+  const body = slots['sidebar.right.pane.tab']
+  assert.equal(body.key, tab.id)
+  const board = body.render()
+  assert.equal(board.tag, api.Board)
+  assert.equal(board.props.side, true)
+  const today = '2026-12-30'
+  const key = '2026-12-28&to=2027-01-03&view=list'
+  Object.assign(board.props.page, { date: today, snapshot: { key, today, tasks: [] } })
+  const tree = api.renderBoard(board.props)
+  assert.equal(withClass(tree, 'pt-assist-toggle').length, 0)
+  assert.equal(withClass(tree, 'pt-tabs').length, 0)
+  const list = nodes(tree, n => n.tag === api.WeeklyList)[0].props
+  assert.equal(list.layout, 'agenda')
+  assert.equal(list.focusDate, today)
+  const agenda = api.WeeklyList(list)
+  assert.equal(withClass(agenda, 'pt-agenda-day').length, 7)
+  assert.equal(withClass(agenda, 'pt-add').length, 7)
+  const el = { children: Array.from({ length: 7 }, (_, i) => ({ offsetTop: i * 100 })) }
+  withClass(agenda, 'pt-log')[0].props.ref.current = el
+  api.effects.at(-1)()
+  assert.equal(el.scrollTop, 200)
+  const three = api.WeeklyList({ ...list, layout: 'three' })
+  assert.equal(withClass(three, 'pt-log')[0].props['data-layout'], 'three')
+  assert.equal(withClass(three, 'pt-log-grid').length, 1)
+})
+
+function startDockDrag(memo, layout = 'week') {
+  const api = clientApi()
+  const item = { id: 'test1', version: 3, title: '整理文档', note: '' }
+  const task = { ...item, startDate: '2026-12-31', endDate: '2027-01-01', startTime: '00:00', endTime: '23:59', status: 'done' }
+  const writes = []
+  const props = { plans: [{ ...item, kind: 'plan' }], tasks: [task], period: api.range('2026-12-31', 'list'),
+    memo, layout, showWeek(day) { props.period = api.range(day, 'list'); props.tasks = [] },
+    submit(action, args) { writes.push({ action, ...args }) } }
+  const render = () => api.renderList(props)
+  const tab = { closest: () => null }
+  const page = { contains: () => true }
+  let hit = tab
+  const root = { closest: () => page, setPointerCapture() {},
+    ownerDocument: { elementFromPoint: () => hit } }
+  const grid = { getBoundingClientRect: () => ({ left: 0, width: 700 }) }
+  const source = { setPointerCapture() {}, closest: s => s === '.pt-list' ? root :
+    !memo && s === '.pt-log-grid' && layout !== 'agenda' ? grid : null,
+    getBoundingClientRect: () => ({ left: 0, top: 0, width: 210 }) }
+  const event = { pointerId: 3, isPrimary: true, button: 0, clientY: 10, clientX: 45 }
+  function start() {
+    withClass(render(), 'pt-list-card')[0].props.onPointerDown({ ...event, currentTarget: source })
+    assert.equal(withClass(render(), 'pt-drop-dock').length, 0)
+    point()
+  }
+  function point(target) {
+    hit = target ? dropHit(target) : tab
+    render().props.onPointerMove({ ...event, clientX: 120 })
+    api.paint()
+  }
+  start()
+  return { render, point, start, writes, advance: api.advance,
+    cancel() { render().props.onPointerCancel(event) },
+    release() { render().props.onPointerUp(event) } }
+}
+
+test('备忘拖动显示迷你清单，悬停翻周，落到日期仅创建一次当日全天待办', () => {
+  const drag = startDockDrag(true)
+  const mini = () => withClass(drag.render(), 'pt-mini-day')
+  assert.equal(mini().length, 7)
+  assert.equal(withClass(drag.render(), 'pt-note').length, 1)
+  assert.equal(withClass(drag.render(), 'pt-log-grid').length, 0)
+  assert.equal(withClass(drag.render(), 'pt-drop-zone').length, 1)
+  assert.equal(withClass(mini()[3], 'pt-done').length, 1)
+  drag.point(withClass(drag.render(), 'pt-week-transfer')[1])
+  drag.advance(999)
+  assert.equal(mini()[0].props['aria-label'], '2026-12-28')
+  drag.advance(1)
+  assert.equal(mini()[0].props['aria-label'], '2027-01-04')
+  assert.equal(drag.writes.length, 0)
+  drag.point(mini()[4])
+  assert.equal(mini()[4].props['data-drop'], true)
+  assert.equal(withClass(withClass(drag.render(), 'pt-drag-ghost')[0], 'pt-todo').length, 1)
+  drag.release()
+  drag.release()
+  assert.deepEqual(drag.writes, [{ action: 'schedule_plan', id: 'test1', version: 3,
+    startDate: '2027-01-08', endDate: '2027-01-08', startTime: '00:00', endTime: '23:59', status: 'todo' }])
+  assert.equal(withClass(drag.render(), 'pt-drop-dock').length, 0)
+  assert.equal(withClass(drag.render(), 'pt-note').length, 1)
+})
+
+test('普通清单及会话快捷清单拖动均显示底部备忘、回收站，取消后不写入', () => {
+  for (const layout of ['week', 'three', 'agenda']) {
+    const drag = startDockDrag(false, layout)
+    const zones = () => withClass(drag.render(), 'pt-drop-zone')
+    assert.deepEqual(zones().map(n => n.props['data-drop-action']), ['plans', 'trash'])
+    drag.point(zones()[0])
+    assert.equal(zones()[0].props['data-drop'], true)
+    drag.release()
+    assert.deepEqual(drag.writes, [{ action: 'unplan_task', id: 'test1', version: 3 }])
+    const cancel = startDockDrag(false, layout)
+    cancel.point(withClass(cancel.render(), 'pt-drop-zone')[1])
+    cancel.cancel()
+    cancel.release()
+    assert.equal(cancel.writes.length, 0)
+    assert.equal(withClass(cancel.render(), 'pt-drop-dock').length, 0)
+  }
+})
+
+test('拖动预览和投放区共享顶层，悬停切换目标、离开恢复，松手立即提交并在动画后清理', () => {
+  for (const memo of [true, false]) {
+    const drag = startDockDrag(memo)
+    const layer = () => withClass(drag.render(), 'pt-drag-layer')[0]
+    const dock = () => withClass(layer(), 'pt-drop-dock')[0]
+    const zones = () => withClass(dock(), 'pt-drop-zone')
+    assert.equal(layer().props.popover, 'manual')
+    assert.equal(dock().props.popover, undefined)
+    assert.equal(withClass(layer(), 'pt-drag-ghost').length, 1)
+    assert.equal(withClass(dock(), 'pt-drop-chip')[0].children[0].children[0], '整理文档')
+    if (!memo) {
+      drag.point(zones()[0])
+      assert.equal(layer().props['data-action'], 'plans')
+    }
+    drag.point(zones().at(-1))
+    assert.equal(layer().props['data-action'], 'trash')
+    assert.equal(dock().props['data-action'], 'trash')
+    drag.point()
+    assert.equal(layer().props['data-action'], undefined)
+    assert.equal(drag.writes.length, 0)
+    drag.point(zones().at(-1))
+    drag.release()
+    assert.equal(layer().props['data-landing'], true)
+    assert.equal(drag.writes.length, 1)
+    drag.advance(100)
+    assert.equal(dock().props['data-action'], 'trash')
+    drag.advance(110)
+    assert.equal(dock(), undefined)
+    assert.equal(drag.writes.length, 1)
+  }
+})
+
+test('投放动画未结束时开始下一次拖动，旧定时器不会清除新的投放目标', () => {
+  const drag = startDockDrag(false)
+  const zones = () => withClass(drag.render(), 'pt-drop-zone')
+  drag.point(zones()[0])
+  drag.release()
+  assert.equal(drag.writes[0].action, 'unplan_task')
+  drag.advance(50)
+  drag.start()
+  drag.point(zones().at(-1))
+  drag.advance(300)
+  assert.equal(zones().at(-1).props['data-drop'], true)
+  drag.cancel()
+  assert.equal(zones().length, 0)
+  assert.equal(drag.writes.length, 1)
+})
+
+test('会话快捷清单的投放区以面板为准居中，缩放后重新定位，拖动结束关闭', () => {
+  const api = clientApi()
+  const task = { id: 't', title: '任务', status: 'todo', startDate: '2026-12-30', endDate: '2026-12-30',
+    startTime: '00:00', endTime: '23:59' }
+  const props = { period: api.range(task.startDate, 'list'), tasks: [task], plans: [], layout: 'agenda' }
+  const view = api.renderList(props)
+  api.effects.length = 0
+  const root = { setPointerCapture() {}, ownerDocument: { elementFromPoint: () => null } }
+  const source = { closest: s => s === '.pt-list' ? root : null, setPointerCapture() {},
+    getBoundingClientRect: () => ({ left: 900, top: 250, width: 320 }) }
+  const event = { pointerId: 1, isPrimary: true, button: 0, clientX: 950, clientY: 260 }
+  withClass(view, 'pt-list-card')[0].props.onPointerDown({ ...event, currentTarget: source })
+  view.props.onPointerMove({ ...event, clientY: 300 })
+  api.paint()
+  let open = false, resize, disconnected = false
+  const box = { left: 900, bottom: 760, width: 340, height: 700 }
+  const pane = { getBoundingClientRect: () => box }
+  const win = { innerHeight: 800, addEventListener() {}, removeEventListener() {},
+    ResizeObserver: class {
+      constructor(fn) { resize = fn }
+      observe(el) { assert.equal(el, pane) }
+      disconnect() { disconnected = true }
+    } }
+  const dock = { style: {} }
+  const el = { querySelector: () => dock, closest: () => pane, ownerDocument: { defaultView: win },
+    showPopover() { open = true }, matches: () => open, hidePopover() { open = false } }
+  const drag = api.renderList(props)
+  withClass(drag, 'pt-drag-layer')[0].props.ref.current = el
+  const cleanups = api.effects.map(start => start())
+  assert.equal(open, true)
+  assert.deepEqual(dock.style, { left: '1070px', maxWidth: '316px', bottom: '96px' })
+  Object.assign(box, { left: 670, width: 570, bottom: 800, height: 800 })
+  resize()
+  assert.deepEqual(dock.style, { left: '955px', maxWidth: '546px', bottom: '64px' })
+  box.height = 320
+  resize()
+  assert.equal(dock.style.bottom, '32px')
+  drag.props.onPointerCancel(event)
+  cleanups.forEach(stop => stop?.())
+  assert.equal(open, false)
+  assert.equal(disconnected, true)
+})
+
+test('清单和备忘均不支持拖动切换标签，只有投进回收站才删除原条目', async () => {
+  for (const memo of [true, false]) {
+    const api = clientApi(undefined, memo ? 'memo' : 'list')
+    const tabs = withClass(api.renderBoard(), 'pt-tabs')[0]
+    assert.doesNotMatch(JSON.stringify(tabs), /data-to-memo|data-show-list|data-drop-action/)
+    const outside = startDockDrag(memo)
+    outside.advance(2000)
+    outside.release()
+    assert.equal(outside.writes.length, 0)
+    const drag = startDockDrag(memo)
+    const trash = withClass(drag.render(), 'pt-drop-zone').at(-1)
+    drag.point(trash)
+    assert.equal(drag.writes.length, 0)
+    drag.release()
+    assert.deepEqual(drag.writes, [{ action: memo ? 'delete_plan' : 'delete_task', id: 'test1', version: 3 }])
+    const run = createTasks(memory().table())
+    const item = await run(memo ? 'create_plan' : 'create_task', { title: '待删除', note: '内容' })
+    const view = api.WeeklyList({ memo, plans: memo ? [item] : [], tasks: memo ? [] : [item],
+      period: api.range(item.startDate || '2026-12-31', 'list'), submit: run })
+    const deleted = await moveListCard(view, withClass(view, 'pt-list-card')[0], trash)
+    assert.equal(deleted.deleted, item.id)
+    const { undo } = await run('list_tasks', {}, 'list')
+    assert.deepEqual(await run('undo', { token: undo.token }), { ...item, version: item.version + 1 })
+  }
+})
+
+test('跨天卡片和半天卡片下方的添加按钮各自避开占用行，全天省略时刻，勾选保留排期', () => {
+  const api = clientApi()
+  const period = api.range('2026-12-31', 'list')
+  const task = { id: 'two', title: '两天', note: '', status: 'todo', version: 4, startTime: '00:00',
+    endTime: '23:59', startDate: period.from, endDate: '2026-12-29' }
+  const tasks = [task, { ...task, id: 'half', status: 'done', endDate: period.from, endTime: '12:00' }]
+  let write, edited
+  const view = api.WeeklyList({ period, tasks, plans: [], submit(action, args) { write = { action, ...args } },
+    edit(item) { edited = item } })
+  assert.deepEqual(withClass(view, 'pt-add-row').map(row => row.props.style.gridRow), [4,3,2,2,2,2,2])
+  const buttons = withClass(view, 'pt-circle').filter(n => n.tag === 'button')
+  assert.equal(buttons.length, 2)
+  assert.deepEqual(buttons.map(n => n.props['aria-pressed']), [false, true])
+  buttons[1].props.onClick()
+  assert.deepEqual(write, { action: 'update_task', id: 'half', version: 4, status: 'todo' })
+  buttons[0].props.onClick()
+  assert.deepEqual(write, { action: 'update_task', id: 'two', version: 4, status: 'done' })
+  const [full, half] = withClass(view, 'pt-list-card')
+  assert.equal(nodes(full, n => n.tag === 'small').length, 0)
+  assert.equal(nodes(half, n => n.tag === 'small')[0].children[0], '上午')
+  full.props.onClick({ detail: 1 })
+  assert.equal(edited, task)
+})
+
+test('备忘排期保留原卡片，跨年快捷日期及自定义时间在保存后才写入', async () => {
+  const api = clientApi()
+  const run = createTasks(memory().table())
+  const plan = await run('create_plan', { title: '评审', note: '校对' })
+  const day = '2026-12-31'
+  const view = api.WeeklyList({ memo: true, period: api.range(day, 'list'), today: day, tasks: [], plans: [plan], submit: run })
+  const tools = nodes(view, n => n.tag === api.MemoDateButton)[0].props
+  const button = () => api.renderDateButton(tools)
+  nodes(button(), n => n.props?.title === '安排日期')[0].props.onClick({ currentTarget: {} })
+  const props = nodes(button(), n => n.tag === api.MemoSchedule)[0].props
+  assert.equal(withClass(view, 'pt-list-card').length, 1)
+  assert.equal(nodes(view, n => n.tag === api.InlineEntry).length, 0)
+  const picker = clientApi()
+  const render = () => picker.renderSchedule(props)
+  const click = label => nodes(render(), n => n.tag === 'button' && n.children.includes(label))[0].props.onClick()
+  const grid = () => nodes(render(), n => n.tag === picker.DateGrid)[0].props
+  assert.equal(grid().start, day)
+  assert.equal(nodes(render(), n => n.tag === picker.TimeGrid).length, 0)
+  click('明天')
+  assert.equal(grid().start, '2027-01-01')
+  click('下周一')
+  assert.equal(grid().start, '2027-01-04')
+  click('设置时间')
+  const clock = () => nodes(render(), n => n.tag === picker.TimeGrid)[0].props
+  clock().choose('15:30', '00:00', true)
+  assert.equal(grid().end, '2027-01-04')
+  click('恢复全天')
+  click('设置时间')
+  assert.equal(clock().endTime, '23:59')
+  grid().choose('2027-01-04', '2027-01-05')
+  clock().choose('09:30', '14:15', false)
+  assert.deepEqual((await run('list_plans', {})).plans, [plan])
+  const task = await render().props.onSubmit({ preventDefault() {} })
+  assert.equal(task.id, plan.id)
+  assert.equal(task.note, plan.note)
+  assert.deepEqual([task.startDate, task.endDate, task.startTime, task.endTime, task.status],
+    ['2027-01-04', '2027-01-05', '09:30', '14:15', 'todo'])
+  assert.equal((await run('list_plans', {})).count, 0)
+})
+
+test('备忘排期面板避开窗口边缘，点击外部取消并清理监听', () => {
+  const api = clientApi()
+  const listeners = {}
+  const bus = {
+    addEventListener(type, fn) { listeners[type] = fn },
+    removeEventListener(type, fn) { if (listeners[type] === fn) delete listeners[type] },
+  }
+  const win = { ...bus, innerWidth: 1024, innerHeight: 700, ResizeObserver: class {
+    observe() {}
+    disconnect() {}
+  } }
+  const root = { getBoundingClientRect: () => ({ left: 200, right: 960 }) }
+  const anchor = { ownerDocument: { ...bus, defaultView: win }, closest: () => root,
+    contains: node => node === anchor, getBoundingClientRect: () => ({ right: 246, top: 610, bottom: 636 }) }
+  const el = { style: {}, focus() {}, showPopover() { this.open = true }, hidePopover() { this.open = false },
+    contains: node => node === el, getBoundingClientRect: () => ({ width: 340, height: 420 }) }
+  let closed = false
+  const form = api.renderSchedule({ anchor, item: { version: 1, title: '周报' }, today: '2026-12-31',
+    close() { closed = true } })
+  form.props.ref.current = el
+  const cleanup = api.effects.map(start => start())
+  assert.equal(el.open, true)
+  assert.equal(el.style.left, '208px')
+  assert.equal(el.style.top, '184px')
+  anchor.getBoundingClientRect = () => ({ right: 958, top: 50, bottom: 76 })
+  listeners.scroll()
+  assert.equal(el.style.left, '612px')
+  assert.equal(el.style.top, '82px')
+  listeners.pointerdown({ target: el })
+  listeners.focusin({ target: anchor })
+  assert.equal(closed, false)
+  listeners.pointerdown({ target: {} })
+  assert.equal(closed, true)
+  cleanup.forEach(stop => stop())
+  assert.equal(el.open, false)
+  assert.deepEqual(listeners, {})
+})
+
+test('备忘排期取消不写入，保存后留在备忘，点击查看才切到所选周', async () => {
+  const day = '2026-12-31'
+  const next = '2027-01-04'
+  const item = { id: 'memo', kind: 'plan', version: 1, title: '年会', note: '' }
+  const data = { key: '2026-12-28&to=2027-01-03&view=list', today: day, plans: [item], tasks: [] }
+  const writes = []
+  const api = clientApi(async (_, options) => {
+    if (!options.body) return Response.json({ ...data, taskApi: 12, plans: [] })
+    const { action, args } = JSON.parse(options.body)
+    writes.push(action)
+    return Response.json(args)
+  }, 'memo', day, data)
+  const list = () => nodes(api.renderBoard(), n => n.tag === api.WeeklyList)[0].props
+  let closed = 0
+  const props = { item, today: day, submit: list().submit, anchor: { focus() {} }, close() { closed++ } }
+  const picker = clientApi()
+  const render = () => picker.renderSchedule(props)
+  render().props.onKeyDown({ key: 'Escape', preventDefault() {}, stopPropagation() {} })
+  assert.equal(closed, 1)
+  assert.equal(writes.length, 0)
+  nodes(render(), n => n.tag === picker.DateGrid)[0].props.choose(next, next)
+  await render().props.onSubmit({ preventDefault() {} })
+  assert.deepEqual(writes, ['schedule_plan'])
+  assert.equal(list().memo, true)
+  assert.equal(list().plans.length, 0)
+  nodes(api.renderBoard(), n => n.tag === 'button' && n.children.includes('查看清单'))[0].props.onClick()
+  assert.equal(list().memo, false)
+  assert.equal(list().period.from, next)
+})
+
+test('原地编辑已完成任务只有保存按钮，保存不改变状态和时刻', async () => {
+  const api = clientApi()
+  const run = createTasks(memory().table())
+  const item = await run('create_task', { title: '初稿', status: 'done', startDate: '2026-12-30',
+    startTime: '13:05', endTime: '14:25' })
+  const draft = { item, buffer: { dates: { startDate: item.startDate, endDate: item.endDate,
+    startTime: item.startTime, endTime: item.endTime }, text: item.title } }
+  const form = api.InlineEntry({ draft, submit: run })
+  assert.deepEqual(nodes(form, n => n.props?.type === 'submit').map(n => n.children[0]), ['保存'])
+  nodes(form, n => n.tag === 'textarea')[0].props.ref.current = {
+    value: '终稿', setCustomValidity() {}, reportValidity: () => true }
+  const updated = await form.props.onSubmit({ preventDefault() {} })
+  assert.deepEqual(updated, { ...item, version: item.version + 1, title: '终稿' })
+})
+
+test('主页面和侧栏共用写入通知，每个视图只刷新一次，关闭后移除监听', async () => {
+  const reads = []
+  const today = '2026-12-30'
+  const api = clientApi(async (url, options) => {
+    if (options.body) return Response.json({ id: 'one', startDate: today, endDate: today })
+    reads.push(url)
+    return Response.json({ taskApi: 12, today, tasks: [], plans: [] })
+  })
+  function mount(date, side) {
+    const { from, to } = api.range(date, 'list')
+    const key = from + '&to=' + to + '&view=list'
+    const page = { date, snapshot: { today, key, tasks: [], plans: [] } }
+    const view = api.renderBoard({ page, side })
+    const cleanup = api.effects.splice(0).map(run => run())
+    return { list: nodes(view, n => n.tag === api.WeeklyList)[0].props,
+      close() { cleanup.forEach(stop => stop?.()) } }
+  }
+  const main = mount(today, false)
+  const side = mount('2027-01-04', true)
+  assert.equal(reads.length, 0)
+  await main.list.submit('update_task', { id: 'one', status: 'done' })
+  assert.equal(reads.length, 2)
+  assert.ok(reads.some(url => url.includes('from=2027-01-04')))
+  assert.ok(reads.some(url => url.includes('from=2026-12-28')))
+  side.close()
+  await main.list.submit('update_task', { id: 'one', status: 'todo' })
+  assert.equal(reads.length, 3)
+  main.close()
+})
+
+test('清单输入草稿切换备忘后恢复，Esc 取消不写入', () => {
+  const today = '2026-12-30'
+  const key = '2026-12-28&to=2027-01-03&view=list'
+  const api = clientApi(undefined, 'list', today, { key, today, tasks: [], plans: [] })
+  const list = () => nodes(api.renderBoard(), n => n.tag === api.WeeklyList)[0].props
+  const tab = mode => nodes(api.renderBoard(), n => n.props?.key === mode)[0].props.onClick()
+  const entry = () => api.InlineEntry(nodes(api.WeeklyList(list()), n => n.tag === api.InlineEntry)[0].props)
+  list().add('todo', today, today, { startTime: '00:00', endTime: '12:00' })
+  const input = { value: '尚未提交', dataset: {}, setCustomValidity() {} }
+  nodes(entry(), n => n.tag === 'textarea')[0].props.onInput({ currentTarget: input })
+  tab('memo')
+  assert.equal(list().memo, true)
+  assert.equal(list().draft, undefined)
+  tab('list')
+  assert.equal(list().draft.buffer.dates.endTime, '12:00')
+  assert.equal(nodes(entry(), n => n.tag === 'textarea')[0].props.defaultValue, input.value)
+  entry().props.onKeyDown({ key: 'Escape', preventDefault() {}, stopPropagation() {} })
+  assert.equal(list().draft, null)
 })
 
 function weekHover() {
@@ -1273,10 +1867,10 @@ test('清单向前后周移动保留状态、时间和时长，跨年落点正�
     const task = await run('create_task', { status, title: '跨夜', startDate: '2026-12-30', endDate: '2026-12-31',
       startTime: '23:18', endTime: '02:07' })
     const view = render(task)
-    const moved = await moveListCard(view, withClass(view, 'pt-list-card')[0], withClass(view, 'pt-week-transfer')[1], 250)
+    const moved = await moveListCard(view, withClass(view, 'pt-list-card')[0], toolbarTarget('data-week', 1), 250)
     assert.deepEqual(moved, { ...task, version: 2, startDate: '2027-01-06', endDate: '2027-01-07' })
     const next = api.WeeklyList({ tasks: [moved], plans: [], period: api.range(moved.startDate, 'list'), submit: run })
-    const back = await moveListCard(next, withClass(next, 'pt-list-card')[0], withClass(next, 'pt-week-transfer')[0], 250)
+    const back = await moveListCard(next, withClass(next, 'pt-list-card')[0], toolbarTarget('data-week'), 250)
     assert.deepEqual(back, { ...task, version: 3 })
   }
 })
@@ -1329,7 +1923,7 @@ test('清单已有任务从周一移动到周二，拖到待规划，取消和�
   const moved = await moveListCard(view, card, tuesday, 50)
   assert.deepEqual(moved, { ...task, startDate: '2026-12-29', endDate: '2026-12-29', version: 2 })
   const next = render(moved)
-  const plan = await moveListCard(next, withClass(next, 'pt-list-card')[0], withClass(next, 'pt-tray')[0], 150)
+  const plan = await moveListCard(next, withClass(next, 'pt-list-card')[0], memoTarget(), 150)
   assert.deepEqual(plan, { id: task.id, version: 3, kind: 'plan', title: task.title, note: '' })
 })
 
@@ -1436,17 +2030,17 @@ test('清单预览逐帧跟随指针，同一列内连续移动，松手按最�
   card.onPointerMove({ ...e, clientX: 320 })
   card.onPointerMove({ ...e, clientX: 350 })
   assert.equal(api.paint(), 1)
-  assert.equal(style.transform, 'translate3d(300px,60px,0)')
+  assert.equal(style.transform, 'translate3d(310px,80px,0)')
   assert.equal(style.width, '80px')
   card.onPointerMove({ ...e, clientX: 355, clientY: 110 })
   assert.equal(api.paint(), 1)
-  assert.equal(style.transform, 'translate3d(305px,70px,0)')
+  assert.equal(style.transform, 'translate3d(315px,90px,0)')
   card.onPointerMove({ ...e, clientX: 399 })
   api.paint()
-  assert.equal(style.transform, 'translate3d(349px,60px,0)')
+  assert.equal(style.transform, 'translate3d(359px,80px,0)')
   card.onPointerMove({ ...e, clientX: 401 })
   api.paint()
-  assert.equal(style.transform, 'translate3d(351px,60px,0)')
+  assert.equal(style.transform, 'translate3d(361px,80px,0)')
   assert.equal(saved, undefined)
   card.onPointerMove({ ...e, clientX: 365 })
   card.onPointerUp({ ...e, clientX: 355, clientY: 110 })
@@ -1482,7 +2076,7 @@ test('宽屏拖动三天任务时保留三列宽度，预览日期和落点一�
   card.onPointerMove({ ...e, clientX: 740 })
   api.paint()
   assert.equal(style.width, '468px')
-  assert.equal(style.transform, 'translate3d(496px,60px,0)')
+  assert.equal(style.transform, 'translate3d(506px,80px,0)')
   const preview = api.renderList(props)
   const ghost = withClass(preview, 'pt-drag-ghost')[0]
   assert.match(nodes(ghost, n => n.tag === 'small')[0].children[0], /2026-12-30.*2027-01-01/)
@@ -1671,17 +2265,16 @@ function dragAndSave(date, left, right) {
   return save
 }
 
-test('清单空白处单击默认全天，格内拖动选半天，支持反向跨日和整日', async () => {
+test('清单空白处单击或轻微抖动不新建，格内拖动选半天，支持反向跨日和整日', async () => {
   const day = '2026-12-30'
+  for (const [left, right] of [[225,225], [275,277], [299,301], [675,675]]) {
+    assert.equal(await dragAndSave(day, left, right), undefined)
+  }
   for (const [left, right, from, to, begin, end] of [
-    [225, 225, day, day, '00:00', '23:59'],
-    [275, 277, day, day, '00:00', '23:59'],
-    [299, 301, day, day, '00:00', '23:59'],
     [225, 235, day, day, '00:00', '12:00'],
     [275, 285, day, '2026-12-31', '12:00', '00:00'],
     [325, 275, day, '2026-12-31', '12:00', '12:00'],
     [225, 375, day, '2026-12-31', '00:00', '23:59'],
-    [675, 675, '2027-01-03', '2027-01-03', '00:00', '23:59'],
     [675, 665, '2027-01-03', '2027-01-04', '12:00', '00:00'],
   ]) {
     const saved = await dragAndSave(day, left, right)

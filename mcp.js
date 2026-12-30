@@ -4,9 +4,9 @@ import { check, InputError, object } from './tasks.js'
 
 export const serverName = 'personal_tasks'
 const date = { type: 'string', description: '本地日期 YYYY-MM-DD' }
-const kind = { type: 'string', enum: ['task', 'plan'], description: '条目类型，默认 task（已排期），plan 表示待规划（未规划）' }
+const kind = { type: 'string', enum: ['task', 'plan'], description: '条目类型，默认 task（已排期），plan 表示备忘（未规划）' }
 const id = { type: 'string', description: 'list_tasks 返回的条目 ID' }
-const version = { type: 'integer', description: '查询返回的版本号。修改或删除待规划、互转类型时必填' }
+const version = { type: 'integer', description: '查询返回的版本号。修改或删除备忘、互转类型时必填' }
 const search = {
   query: { type: 'string', maxLength: 160, description: '在标题及内容中搜索' },
   offset: { type: 'integer', minimum: 0 }, limit: { type: 'integer', minimum: 1, maximum: 100 },
@@ -26,18 +26,18 @@ function tool(name, description, properties, required = []) {
 }
 
 export const tools = [
-  tool('list_tasks', '默认查询已排期任务，open 或 todo 表示待办，done 表示已完成。planned 按区间交集，completed 按完成日。查待规划传 kind=plan，仅支持 ID、关键词和分页。默认每页 50 项。', {
+  tool('list_tasks', '默认查询已排期任务，open 或 todo 表示待办，done 表示已完成。planned 按区间交集，completed 按完成日。查备忘传 kind=plan，仅支持 ID、关键词和分页。默认每页 50 项。', {
     kind, id, from: date, to: date,
     dateBy: { type: 'string', enum: ['planned', 'completed'] },
     status: { type: 'string', enum: ['all', 'open', 'todo', 'done'] },
     ...search,
   }),
-  tool('create_task', '新建任务，默认今天全天待办。新增待规划传 kind=plan，只填写标题和可选内容。', edit, ['title']),
-  tool('update_task', '按当前类型和 ID 修改条目，省略字段保持原值。待规划仅可编辑标题和内容。互转时只传标识、版本、moveTo 及目标排期。', {
+  tool('create_task', '新建任务，默认今天全天待办。新增备忘传 kind=plan，只填写标题和可选内容。', edit, ['title']),
+  tool('update_task', '按当前类型和 ID 修改条目，省略字段保持原值。备忘仅可编辑标题和内容。互转时只传标识、版本、moveTo 及目标排期。', {
     id, version, ...edit,
     moveTo: { type: 'string', enum: ['task', 'plan'], description: '仅互转时填写。kind=plan 转 task 须给 startDate，默认全天待办。task 转 plan 将清除排期和状态。' },
   }, ['id']),
-  tool('delete_task', '按 ID 删除条目，请先查询核对。删除待规划传 kind=plan 和版本号。', { kind, id, version }, ['id']),
+  tool('delete_task', '按 ID 删除条目，请先查询核对。删除备忘传 kind=plan 和版本号。', { kind, id, version }, ['id']),
 ]
 export const publicNames = tools.map(t => 'mcp__' + serverName + '__' + t.name)
 
@@ -85,7 +85,7 @@ async function rpc(message, execute) {
     const versions = ['2025-11-25', '2025-06-18', '2025-03-26']
     return { result: {
       protocolVersion: versions.includes(params?.protocolVersion) ? params.protocolVersion : versions[0],
-      capabilities: { tools: {} }, serverInfo: { name: serverName, version: '0.2.0' },
+      capabilities: { tools: {} }, serverInfo: { name: serverName, version: '0.3.0' },
     } }
   }
   if (method === 'ping') return { result: {} }
