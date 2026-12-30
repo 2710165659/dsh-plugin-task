@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Personal tasks",
-    "description": "Schedule tasks by day or week and manage them in the monthly calendar. Use custom prompts and example questions to sync with Feishu Base through task MCP and the Feishu connector."
+    "description": "Plan tasks on a weekly list or calendar. Use the embedded DSH assistant to record tasks, organize unscheduled items and revisit conversations. Includes task MCP tools."
   }
 }
